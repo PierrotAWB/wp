@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# wp — bulk worktree editor (vidir-style)
+
+# --- Cleanup ---
+TMPDIR_WP=""
+cleanup() { [[ -n "$TMPDIR_WP" ]] && rm -rf "$TMPDIR_WP"; }
+trap cleanup EXIT
+
+# --- Prereqs ---
+if ! git rev-parse --git-dir &>/dev/null; then
+  echo "wp: not a git repository" >&2
+  exit 1
+fi
+
+# --- Gather worktrees ---
+WT_PATHS=()
+WT_BRANCHES=()
+WT_LOCKED=()
+WT_BARE=()
+WT_MAIN=()
+
+cur_path="" cur_branch="" cur_locked=0 cur_bare=0 cur_main=0
+
+while IFS= read -r line || [[ -n "$line" ]]; do
+  if [[ -z "$line" ]]; then
+    if [[ -n "$cur_path" ]]; then
+      WT_PATHS+=("$cur_path")
+      WT_BRANCHES+=("$cur_branch")
+      WT_LOCKED+=("$cur_locked")
+      WT_BARE+=("$cur_bare")
+      WT_MAIN+=("$cur_main")
+    fi
+    cur_path="" cur_branch="" cur_locked=0 cur_bare=0 cur_main=0
+    continue
+  fi
+  case "$line" in
+    worktree\ *) cur_path="${line#worktree }" ;;
+    branch\ *)   cur_branch="${line#branch refs/heads/}" ;;
+    HEAD\ *)     : ;;
+    bare)        cur_bare=1 ;;
+    locked*)     cur_locked=1 ;;
+    detached)    cur_branch="(detached)" ;;
+  esac
+done < <(git worktree list --porcelain; echo)
+
+# flush last entry if no trailing blank
+if [[ -n "$cur_path" ]]; then
+  WT_PATHS+=("$cur_path")
+  WT_BRANCHES+=("$cur_branch")
+  WT_LOCKED+=("$cur_locked")
+  WT_BARE+=("$cur_bare")
+  WT_MAIN+=("$cur_main")
+fi
+
+# Mark first entry as main worktree
+if (( ${#WT_PATHS[@]} > 0 )); then
+  WT_MAIN[0]=1
+fi
+
+count=${#WT_PATHS[@]}
+if (( count <= 1 )); then
+  echo "wp: no linked worktrees to manage"
+  exit 0
+fi
+
+# --- Write temp file ---
+TMPDIR_WP="$(mktemp -d)"
+EDIT_FILE="$TMPDIR_WP/worktrees.txt"
+ORIG_FILE="$TMPDIR_WP/worktrees.orig"
+
+{
+  echo "# wp - edit worktree paths below"
+  echo "# Delete a line to remove that worktree."
+  echo "# Change a path to move it. Do NOT edit line numbers."
+  echo "# Line 1 is the main worktree and cannot be changed."
+  echo "#"
+  for (( i=0; i<count; i++ )); do
+    id=$((i+1))
+    annotation=""
+    if (( WT_MAIN[i] )); then
+      annotation="MAIN "
+    fi
+    if (( WT_BARE[i] )); then
+      annotation+="[bare]"
+    elif [[ -n "${WT_BRANCHES[i]}" ]]; then
+      annotation+="[${WT_BRANCHES[i]}]"
+    fi
+    if (( WT_LOCKED[i] )); then
+      annotation+=" LOCKED"
+    fi
+    printf '%d\t%s  # %s\n' "$id" "${WT_PATHS[i]}" "$annotation"
+  done
+} > "$EDIT_FILE"
+
+cp "$EDIT_FILE" "$ORIG_FILE"
+
+# --- Edit ---
+EDITOR="${EDITOR:-vi}"
+if ! "$EDITOR" "$EDIT_FILE"; then
+  echo "wp: editor exited with error, aborting" >&2
+  exit 1
+fi
+
+# --- Parse edited file ---
+# Use indexed array (bash 3 compatible) — index 0 unused, 1..count map to IDs
+EDITED_PATHS=()
+EDITED_SEEN=()
+
+while IFS= read -r line; do
+  # skip comments and blank lines
+  [[ "$line" =~ ^[[:space:]]*# ]] && continue
+  [[ -z "${line// /}" ]] && continue
+
+  # split on first tab
+  id="${line%%	*}"
+  rest="${line#*	}"
+
+  # strip trailing comment (two spaces + #)
+  path="${rest%%  \#*}"
+  # trim trailing whitespace
+  path="${path%"${path##*[![:space:]]}"}"
+
+  # validate id is a number
+  if ! [[ "$id" =~ ^[0-9]+$ ]]; then
+    echo "wp: invalid line number '$id', aborting" >&2
+    exit 1
+  fi
+
+  if (( id < 1 || id > count )); then
+    echo "wp: unknown line number $id (use 'git worktree add' to create new worktrees)" >&2
+    exit 1
+  fi
+
+  EDITED_PATHS[$id]="$path"
+  EDITED_SEEN[$id]=1
+done < "$EDIT_FILE"
+
+# --- Diff: compute changes ---
+REMOVE_IDS=()
+MOVE_IDS=()
+MOVE_DESTS=()
+
+for (( i=0; i<count; i++ )); do
+  id=$((i+1))
+  orig="${WT_PATHS[i]}"
+
+  if [[ -z "${EDITED_SEEN[$id]:-}" ]]; then
+    # line was deleted
+    if (( id == 1 )); then
+      echo "wp: cannot remove the main worktree (line 1), aborting" >&2
+      exit 1
+    fi
+    REMOVE_IDS+=("$id")
+  else
+    new="${EDITED_PATHS[$id]}"
+    if [[ "$new" != "$orig" ]]; then
+      if (( id == 1 )); then
+        echo "wp: cannot move the main worktree (line 1), aborting" >&2
+        exit 1
+      fi
+      MOVE_IDS+=("$id")
+      MOVE_DESTS+=("$new")
+    fi
+  fi
+done
+
+n_remove=${#REMOVE_IDS[@]}
+n_move=${#MOVE_IDS[@]}
+
+if (( n_remove == 0 && n_move == 0 )); then
+  echo "wp: no changes"
+  exit 0
+fi
+
+# --- Confirm ---
+echo "Planned changes:"
+for (( j=0; j<n_remove; j++ )); do
+  id="${REMOVE_IDS[j]}"
+  idx=$((id-1))
+  echo "  remove: ${WT_PATHS[idx]}"
+done
+for (( j=0; j<n_move; j++ )); do
+  id="${MOVE_IDS[j]}"
+  idx=$((id-1))
+  echo "  move:   ${WT_PATHS[idx]} → ${MOVE_DESTS[j]}"
+done
+
+printf '\nApply? [y/N] '
+read -r answer
+if [[ "$answer" != [yY] ]]; then
+  echo "wp: aborted"
+  exit 0
+fi
+
+# --- Apply: removes first (reverse order), then moves ---
+errors=0
+for (( j=n_remove-1; j>=0; j-- )); do
+  id="${REMOVE_IDS[j]}"
+  idx=$((id-1))
+  path="${WT_PATHS[idx]}"
+  if ! git worktree remove "$path" 2>&1; then
+    echo "wp: failed to remove $path" >&2
+    ((errors++)) || true
+  fi
+done
+
+for (( j=0; j<n_move; j++ )); do
+  id="${MOVE_IDS[j]}"
+  idx=$((id-1))
+  src="${WT_PATHS[idx]}"
+  dst="${MOVE_DESTS[j]}"
+  if ! git worktree move "$src" "$dst" 2>&1; then
+    echo "wp: failed to move $src → $dst" >&2
+    ((errors++)) || true
+  fi
+done
+
+if (( errors > 0 )); then
+  echo "wp: completed with $errors error(s)" >&2
+  exit 1
+fi
+
+echo "wp: done"
